@@ -19,9 +19,9 @@ Convención de fechas: la de Odoo y el SII — el valor publicado para el día D
 es la tasa del día D (verificado: 07-10-2026 = 967,79 en Odoo y en el SII).
 
 Variables de entorno:
-  ODOO_URL, ODOO_DB, ODOO_USER, ODOO_PASSWORD   (password o API key)
+  ODOO_JSONRPC (o ODOO_URL), ODOO_DB, ODOO_USER, ODOO_API_KEY (o ODOO_PASSWORD)
   ODOO_COMPANY_ID     opcional; si falta, todas las compañías con moneda CLP
-  SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY       opcional; si faltan, no escribe en el espejo
+  SUPABASE_URL, SUPABASE_SERVICE_KEY            opcional; si faltan, no escribe en el espejo
   BCCH_USER, BCCH_PASS                          opcional
   FECHA_DESDE         opcional, AAAA-MM-DD (relleno histórico). Por defecto: hoy − DIAS_ATRAS
   DIAS_ATRAS          por defecto 15
@@ -61,6 +61,14 @@ def http_get(url, timeout=60, intentos=3):
     raise RuntimeError('GET %s falló: %s' % (url.split('?')[0], ultimo))
 
 
+def texto(raw):
+    """La API del Banco Central responde en Latin-1 ("dólar"), no en UTF-8."""
+    try:
+        return raw.decode('utf-8')
+    except UnicodeDecodeError:
+        return raw.decode('latin-1')
+
+
 def valido(v):
     return v is not None and 500 < v < 2000  # rango de cordura CLP/USD
 
@@ -75,7 +83,7 @@ def fuente_bcch(desde, hasta):
     q = urllib.parse.urlencode({
         'user': user, 'pass': pwd, 'firstdate': desde.isoformat(),
         'lastdate': hasta.isoformat(), 'timeseries': SERIE_BCCH, 'function': 'GetSeries'})
-    data = json.loads(http_get('https://si3.bcentral.cl/SieteRestWS/SieteRestWS.ashx?' + q))
+    data = json.loads(texto(http_get('https://si3.bcentral.cl/SieteRestWS/SieteRestWS.ashx?' + q)))
     if data.get('Codigo') != 0:
         raise RuntimeError('BCCh: %s' % data.get('Descripcion'))
     out = {}
@@ -97,7 +105,8 @@ def fuente_mindicador(desde, hasta):
     urls = (['https://mindicador.cl/api/dolar'] if (hasta - desde).days <= 25
             else ['https://mindicador.cl/api/dolar/%d' % a for a in anios])
     for url in urls:
-        data = json.loads(http_get(url, timeout=90))
+        # mindicador es lento: un solo reintento para no frenar el job si está caído
+        data = json.loads(texto(http_get(url, timeout=60, intentos=2)))
         for s in data.get('serie', []):
             # '2026-12-01T03:00:00.000Z' = 01-12-2026 en Chile
             f = dt.date.fromisoformat(s['fecha'][:10])
@@ -156,11 +165,14 @@ def obtener(desde, hasta):
 # Destinos
 # --------------------------------------------------------------------------
 def cargar_odoo(tasas, dry):
-    url, db, user, pwd = env('ODOO_URL'), env('ODOO_DB'), env('ODOO_USER'), env('ODOO_PASSWORD')
+    # Acepta los secrets del repo: ODOO_JSONRPC (endpoint .../jsonrpc) y ODOO_API_KEY
+    url = env('ODOO_URL') or env('ODOO_JSONRPC')
+    db, user = env('ODOO_DB'), env('ODOO_USER')
+    pwd = env('ODOO_PASSWORD') or env('ODOO_API_KEY')
     if not all((url, db, user, pwd)):
-        print('Odoo: faltan ODOO_URL/ODOO_DB/ODOO_USER/ODOO_PASSWORD, se omite')
+        print('Odoo: faltan ODOO_JSONRPC/ODOO_DB/ODOO_USER/ODOO_API_KEY, se omite')
         return 0
-    url = url.rstrip('/')
+    url = re.sub(r'/(jsonrpc|xmlrpc(/2)?(/\w+)?)/?$', '', url.strip().rstrip('/'))
     uid = xmlrpc.client.ServerProxy(url + '/xmlrpc/2/common').authenticate(db, user, pwd, {})
     if not uid:
         raise RuntimeError('Odoo: autenticación fallida')
@@ -199,9 +211,9 @@ def cargar_odoo(tasas, dry):
 
 
 def cargar_supabase(tasas, origen, dry):
-    url, key = env('SUPABASE_URL'), env('SUPABASE_SERVICE_ROLE_KEY')
+    url, key = env('SUPABASE_URL'), env('SUPABASE_SERVICE_KEY') or env('SUPABASE_SERVICE_ROLE_KEY')
     if not (url and key):
-        print('Supabase: faltan SUPABASE_URL/SUPABASE_SERVICE_ROLE_KEY, se omite')
+        print('Supabase: faltan SUPABASE_URL/SUPABASE_SERVICE_KEY, se omite')
         return 0
     filas = [{'moneda': 'USD', 'vigente_desde': f.isoformat(), 'tasa_clp': round(v, 2),
               'fuente': '%s dólar observado' % origen[f], 'nota': 'carga diaria fx_dolar_observado'}
