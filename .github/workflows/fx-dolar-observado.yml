@@ -31,13 +31,12 @@ jobs:
           python-version: '3.11'
       - name: Cargar dólar observado
         env:
-          ODOO_URL: ${{ secrets.ODOO_URL }}
+          ODOO_JSONRPC: ${{ secrets.ODOO_JSONRPC }}
           ODOO_DB: ${{ secrets.ODOO_DB }}
           ODOO_USER: ${{ secrets.ODOO_USER }}
-          ODOO_PASSWORD: ${{ secrets.ODOO_PASSWORD }}
-          ODOO_COMPANY_ID: ${{ secrets.ODOO_COMPANY_ID }}
+          ODOO_API_KEY: ${{ secrets.ODOO_API_KEY }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
-          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
           BCCH_USER: ${{ secrets.BCCH_USER }}
           BCCH_PASS: ${{ secrets.BCCH_PASS }}
           FECHA_DESDE: ${{ github.event.inputs.fecha_desde }}
