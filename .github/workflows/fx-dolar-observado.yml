@@ -1,8 +1,9 @@
 name: fx-dolar-observado
 
-# Carga diaria del dólar observado en Odoo (res.currency.rate) y en Supabase
-# (fx_tasa_referencia). Reemplaza la actualización automática de Odoo, que
-# depende de mindicador.cl y dejó de cargar desde el 07-10-2026.
+# Carga diaria de tipos de cambio (USD, EUR, UF, UTM y USD aduanero) en Odoo
+# (res.currency.rate) y en Supabase (fx_tasa_referencia). Reemplaza la
+# actualización automática de Odoo, que depende de mindicador.cl y dejó de
+# cargar desde el 07-10-2026.
 on:
   schedule:
     # 09:20 y 13:20 hora de Chile en verano (UTC-3), lunes a viernes. La segunda
@@ -13,6 +14,10 @@ on:
     inputs:
       fecha_desde:
         description: 'Relleno histórico desde (AAAA-MM-DD). Vacío = últimos 15 días'
+        required: false
+        default: ''
+      monedas:
+        description: 'Monedas separadas por coma (vacío = USD,EUR,UF,UTM,ADU)'
         required: false
         default: ''
       dry_run:
@@ -40,5 +45,6 @@ jobs:
           BCCH_USER: ${{ secrets.BCCH_USER }}
           BCCH_PASS: ${{ secrets.BCCH_PASS }}
           FECHA_DESDE: ${{ github.event.inputs.fecha_desde }}
+          MONEDAS: ${{ github.event.inputs.monedas }}
           DRY_RUN: ${{ github.event.inputs.dry_run }}
         run: python odoo_sync/fx_dolar_observado.py
