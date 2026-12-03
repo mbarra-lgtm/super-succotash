@@ -4793,6 +4793,9 @@ def sync_purchase_orders_incremental(odoo: OdooClient, chunk: int = 800, full: b
         "x_studio_estado_de_pago",
         "x_studio_fecha_de_pago_esperada",
         "x_studio_credito",
+        # SOLPED prioritaria (boolean Studio, dic-2026). Si el campo no existe
+        # en Odoo, available_fields lo descarta y la columna no se toca.
+        "x_studio_es_solped_prioritaria",
         # Ruta de aprobación
         "use_approval_route", "is_under_approval",
         "is_fully_approved", "is_approval_received",
@@ -4824,7 +4827,16 @@ def sync_purchase_orders_incremental(odoo: OdooClient, chunk: int = 800, full: b
             approvers = r.get("current_approvers")
             approvers = [int(x) for x in approvers if x] if isinstance(approvers, list) else None
 
+            # SOLPED prioritaria: bool() directo, NO parse_odoo_bool() (que
+            # convierte False -> None). Acá "no prioritaria" es un dato.
+            # La clave solo viaja si Odoo expone el campo y la columna existe,
+            # para no pisar con NULL ni romper el upsert antes de la migración.
+            extra_po: Dict[str, Any] = {}
+            if "x_studio_es_solped_prioritaria" in fields and sb_has_column(table, "x_studio_es_solped_prioritaria"):
+                extra_po["x_studio_es_solped_prioritaria"] = bool(r.get("x_studio_es_solped_prioritaria"))
+
             rows.append({
+                **extra_po,
                 "odoo_id": int(r["id"]),
                 "name": r.get("name"),
                 "state": r.get("state"),
@@ -4964,6 +4976,70 @@ def backfill_purchase_orders_estado_pago(
             updated += len(rows)
 
     print(f"✅ purchase_orders backfill estado_pago: {updated} filas sobre {len(ids)} candidatos")
+    return updated
+
+
+def backfill_purchase_orders_solped_prioritaria(
+    odoo: OdooClient,
+    chunk_ids: int = 300,
+) -> int:
+    """Llena x_studio_es_solped_prioritaria en las OC que ya estaban en el espejo
+    antes de crear la columna (el incremental por write_date no las vuelve a ver).
+
+    Idempotente: solo toma las filas con la columna en NULL. Como el sync guarda
+    siempre true/false, después de la primera pasada queda en no-op y puede
+    correr en todos los ciclos.
+    """
+    col = "x_studio_es_solped_prioritaria"
+    if not sb_has_column(TB_PURCHASE_ORDERS, col):
+        return 0
+
+    fields = available_fields(odoo, "purchase.order", ["id", col])
+    if col not in fields:
+        print(f"⏭️  purchase_orders backfill solped: {col} no existe en purchase.order")
+        return 0
+
+    # PostgREST corta en 1.000 filas: se pagina por odoo_id.
+    ids: List[int] = []
+    last_id = 0
+    while True:
+        res = (
+            sb.table(TB_PURCHASE_ORDERS)
+              .select("odoo_id")
+              .is_(col, "null")
+              .gt("odoo_id", last_id)
+              .order("odoo_id")
+              .limit(1000)
+              .execute()
+        )
+        err = getattr(res, "error", None)
+        if err:
+            raise RuntimeError(f"Supabase error leyendo purchase_orders sin {col}: {err}")
+        data = getattr(res, "data", None) or []
+        if not data:
+            break
+        ids.extend(int(r["odoo_id"]) for r in data)
+        last_id = ids[-1]
+
+    if not ids:
+        print("✅ purchase_orders backfill solped: nada pendiente")
+        return 0
+
+    updated = 0
+    for part in chunked(ids, chunk_ids):
+        batch = odoo.search_read(
+            "purchase.order", [["id", "in", part]], fields,
+            limit=100000, offset=0, order="id asc",
+            context={"active_test": False},
+        ) or []
+        # Sin write_date a propósito: es un parche de columna, no debe mover
+        # el watermark del incremental.
+        rows = [{"odoo_id": int(r["id"]), col: bool(r.get(col))} for r in batch]
+        if rows:
+            sb_upsert_basic(TB_PURCHASE_ORDERS, rows, on_conflict="odoo_id", batch_size=1000)
+            updated += len(rows)
+
+    print(f"✅ purchase_orders backfill solped: {updated} filas sobre {len(ids)} candidatos")
     return updated
 # =========================
 # Purchase Order Line Incremental
@@ -6865,6 +6941,12 @@ def main():
         backfill_purchase_orders_estado_pago(odoo, chunk_ids=300, limit_ids=50000)
     except Exception as e:
         print(f"⚠️ backfill purchase_orders estado_pago: {e}")
+
+    # SOLPED prioritaria: no-op cuando ya no quedan NULL.
+    try:
+        backfill_purchase_orders_solped_prioritaria(odoo, chunk_ids=300)
+    except Exception as e:
+        print(f"⚠️ backfill purchase_orders solped: {e}")
 
     try:
         sync_purchase_order_lines_incremental(odoo, chunk=1200)
