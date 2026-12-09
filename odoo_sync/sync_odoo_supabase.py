@@ -2017,7 +2017,10 @@ CTX_ALL_PRODUCTS = {"active_test": False}
 # renombran, available_fields() los descarta solo y el sync sigue corriendo.
 ETT_FIELD_MAP: Dict[str, str] = {
     "x_studio_nombre_comercial": "nombre_comercial",
-    "x_studio_descripcion":      "descripcion_ett",
+    # Studio botó la "ó": el nombre técnico real es x_studio_descripcin (confirmado en
+    # producción el 2026-12-09). Con x_studio_descripcion el campo no existía y
+    # available_fields() lo descartaba sin avisar, así que descripcion_ett nunca se llenó.
+    "x_studio_descripcin":       "descripcion_ett",
     "x_studio_item":             "item",
     "x_studio_seccion":          "seccion",
 }
