@@ -436,7 +436,9 @@ def extraer(aviso: dict, texto: str | None) -> tuple[dict | None, dict, str]:
             "model": MODELO, "max_tokens": 4096,
             "system": [{"type": "text", "text": SYSTEM, "cache_control": {"type": "ephemeral"}}],
             "tools": tools, "messages": mensajes,
-            **({"tool_choice": {"type": "tool", "name": "registrar_aviso"}} if texto else {}),
+            # Sonnet 5.5 no acepta tool_choice "tool": si contesta en texto,
+            # el bucle de abajo le pide el registro (rama end_turn).
+            "tool_choice": {"type": "auto"},
         }, beta)
         for k, v in (data.get("usage") or {}).items():
             if isinstance(v, int):

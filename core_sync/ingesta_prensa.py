@@ -57,6 +57,11 @@ log = logging.getLogger("ingesta_prensa")
 API           = "https://api.anthropic.com/v1/messages"
 MODELO        = os.getenv("RADAR_MODELO", "claude-sonnet-5-5")
 
+RECORDATORIO_HERRAMIENTA = ("Registra ahora el resultado llamando a registrar_senales. "
+                            "Si no hay señales, llámala con senales = [].")
+INSTRUCCION_HERRAMIENTA = ("Responde únicamente llamando a la herramienta registrar_senales "
+                           "(con senales = [] si no hay ninguna).")
+
 UA      = "BertonatiRadar/1.0 (+https://bertonati.cl; monitoreo de compras publicas)"
 HEADERS = {"User-Agent": UA}
 
@@ -246,13 +251,33 @@ def clasificar_lote(notas: list) -> tuple[list, dict]:
         "system": [{"type": "text", "text": SYSTEM,
                     "cache_control": {"type": "ephemeral"}}],
         "tools": [herramienta(con_indice=True)],
-        "tool_choice": {"type": "tool", "name": "registrar_senales"},
-        "messages": [{"role": "user", "content": contenido}],
+        "tool_choice": {"type": "auto"},
+        "messages": [{"role": "user", "content": contenido + "\n\n" + INSTRUCCION_HERRAMIENTA}],
     }
     cabeceras = {"x-api-key": _exigir_api_key(),
                  "anthropic-version": "2023-06-01",
                  "content-type": "application/json"}
 
+    # Sonnet 5.5 no acepta tool_choice "tool"/"any": va en "auto" y, si el
+    # modelo contesta en texto sin llamar la herramienta, se le pide una vez más.
+    uso: dict = {}
+    for _ in range(2):
+        data = _post_api(cabeceras, cuerpo)
+        for k, v in (data.get("usage") or {}).items():
+            if isinstance(v, int):
+                uso[k] = uso.get(k, 0) + v
+        for bloque in data.get("content", []):
+            if bloque.get("type") == "tool_use" and bloque.get("name") == "registrar_senales":
+                return bloque["input"].get("senales", []), uso
+        cuerpo["messages"] = cuerpo["messages"] + [
+            {"role": "assistant", "content": data.get("content") or [{"type": "text", "text": "."}]},
+            {"role": "user", "content": RECORDATORIO_HERRAMIENTA},
+        ]
+    log.warning("El modelo no llamó registrar_senales tras 2 intentos")
+    return [], uso
+
+
+def _post_api(cabeceras: dict, cuerpo: dict) -> dict:
     for intento in range(4):
         r = requests.post(API, headers=cabeceras, json=cuerpo, timeout=180)
         if r.status_code == 429 or r.status_code >= 500:
@@ -260,13 +285,10 @@ def clasificar_lote(notas: list) -> tuple[list, dict]:
             log.warning("HTTP %s — esperando %ss", r.status_code, espera)
             time.sleep(espera)
             continue
+        if r.status_code >= 400:
+            log.error("API %s: %s", r.status_code, r.text[:300])
         r.raise_for_status()
-        data = r.json()
-        for bloque in data.get("content", []):
-            if bloque.get("type") == "tool_use":
-                return bloque["input"].get("senales", []), data.get("usage", {})
-        return [], data.get("usage", {})
-
+        return r.json()
     raise RuntimeError("La API de Anthropic no respondió tras 4 intentos")
 
 
