@@ -38,7 +38,7 @@ log = logging.getLogger("clasificar_senales")
 
 # ── Config ──────────────────────────────────────────────────────────────────
 API            = "https://api.anthropic.com/v1/messages"
-MODELO         = os.getenv("RADAR_MODELO", "claude-sonnet-4-5")
+MODELO         = os.getenv("RADAR_MODELO", "claude-sonnet-5-5")
 
 MAX_PASAJES     = int(os.getenv("RADAR_MAX_PASAJES", "40"))
 VENTANA_FUSION  = int(os.getenv("RADAR_VENTANA_FUSION", "900"))

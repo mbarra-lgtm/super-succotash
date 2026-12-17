@@ -55,7 +55,7 @@ log = logging.getLogger("ingesta_prensa")
 
 # ── Config ──────────────────────────────────────────────────────────────────
 API           = "https://api.anthropic.com/v1/messages"
-MODELO        = os.getenv("RADAR_MODELO", "claude-sonnet-4-5")
+MODELO        = os.getenv("RADAR_MODELO", "claude-sonnet-5-5")
 
 UA      = "BertonatiRadar/1.0 (+https://bertonati.cl; monitoreo de compras publicas)"
 HEADERS = {"User-Agent": UA}
