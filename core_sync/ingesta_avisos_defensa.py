@@ -68,7 +68,7 @@ log = logging.getLogger("avisos_defensa")
 
 # ── Config ──────────────────────────────────────────────────────────────────
 API            = "https://api.anthropic.com/v1/messages"
-MODELO         = os.getenv("RADAR_MODELO", "claude-sonnet-4-5")
+MODELO         = os.getenv("RADAR_MODELO", "claude-sonnet-5-5")
 BETA_WEB_FETCH = "web-fetch-2025-09-10"
 PROMPT_VERSION = "defensa-v1"
 
