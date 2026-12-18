@@ -68,6 +68,9 @@ HEADERS = {"User-Agent": UA}
 LOTE          = int(os.getenv("PRENSA_LOTE", "20"))       # notas por llamada
 DIAS_ATRAS    = int(os.getenv("PRENSA_DIAS_ATRAS", "8"))  # ventana de publicación
 MAX_POR_FUENTE = int(os.getenv("PRENSA_MAX_POR_FUENTE", "40"))
+# Pausa entre links de Google News que se resuelven a la URL del medio: cada
+# nota es una consulta más a news.google.com y sin pausa gatillan el 429.
+PAUSA_RESOLVER = float(os.getenv("PRENSA_PAUSA_RESOLVER_S", "0.7"))
 
 T_DOC = "core_documents"
 T_SEN = "core_senales"
@@ -120,6 +123,7 @@ def _resolver_url(url: str, session: requests.Session) -> tuple[str, str | None]
     if "news.google.com" not in url:
         return url, up.urlsplit(url).netloc.replace("www.", "") or None
     try:
+        time.sleep(PAUSA_RESOLVER)
         r = session.get(url, headers=HEADERS, timeout=15, allow_redirects=True)
         final = r.url
         if "news.google.com" not in final:
@@ -135,10 +139,31 @@ def _resolver_url(url: str, session: requests.Session) -> tuple[str, str | None]
     return url, None
 
 
+def _get_con_espera(session: requests.Session, url: str, timeout: int = 45) -> requests.Response:
+    """GET a Google News con espera ante 429.
+
+    Google News limita por IP y el runner de GitHub comparte IP con otros
+    jobs: un 429 suelto no es una caída. Se espera retry-after o 30/60/120 s
+    antes de rendirse (desde el 11-12-2026 la última fuente de la corrida
+    caía siempre en 429).
+    """
+    for intento in range(4):
+        r = session.get(url, headers=HEADERS, timeout=timeout)
+        if r.status_code != 429 or intento == 3:
+            r.raise_for_status()
+            return r
+        try:
+            espera = int(r.headers.get("retry-after", ""))
+        except ValueError:
+            espera = 30 * 2 ** intento
+        log.warning("   429 de Google News — esperando %ss (intento %d/3)", espera, intento + 1)
+        time.sleep(min(espera, 180))
+    raise RuntimeError("inalcanzable")
+
+
 def leer_feed(fuente: dict, session: requests.Session) -> list:
     """Devuelve notas {url, titulo, snippet, medio, fecha, dominio} del RSS."""
-    r = session.get(fuente["landing_url"], headers=HEADERS, timeout=45)
-    r.raise_for_status()
+    r = _get_con_espera(session, fuente["landing_url"])
 
     try:
         raiz = ET.fromstring(r.content)
