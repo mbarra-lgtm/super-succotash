@@ -175,9 +175,30 @@ def normalizar_url(url: str) -> str:
     return up.urlunsplit((p.scheme or "https", p.netloc.lower(), p.path, up.urlencode(q), ""))
 
 
+def _get_con_espera(session: requests.Session, url: str, timeout: int = 45) -> requests.Response:
+    """GET a Google News con espera ante 429.
+
+    Google News limita por IP y el runner de GitHub comparte IP con otros
+    jobs: un 429 suelto no es una caída. Se espera retry-after o 30/60/120 s
+    antes de rendirse (desde el 11-12-2026 la última fuente de la corrida
+    caía siempre en 429).
+    """
+    for intento in range(4):
+        r = session.get(url, headers=HEADERS, timeout=timeout)
+        if r.status_code != 429 or intento == 3:
+            r.raise_for_status()
+            return r
+        try:
+            espera = int(r.headers.get("retry-after", ""))
+        except ValueError:
+            espera = 30 * 2 ** intento
+        log.warning("   429 de Google News — esperando %ss (intento %d/3)", espera, intento + 1)
+        time.sleep(min(espera, 180))
+    raise RuntimeError("inalcanzable")
+
+
 def _items(url: str, session: requests.Session) -> list:
-    r = session.get(url, headers=HEADERS, timeout=45)
-    r.raise_for_status()
+    r = _get_con_espera(session, url)
     try:
         return list(ET.fromstring(r.content).iter("item"))
     except ET.ParseError as e:
