@@ -13,6 +13,20 @@ Lógica:
     resetea por fecha (ver nota abajo)
   - Solo escribe las que son nuevas o cambiaron
 
+Nota sobre las fichas rotas (bug corregido 2026-12-24)
+------------------------------------------------------
+Algunas licitaciones aparecen en el listado de activas pero su ficha responde
+HTTP 500 siempre. Como las altas se procesan en orden alfabetico, las rotas
+quedaban primeras en TODAS las corridas, y cada una gastaba 3,5 min en
+reintentos: con cuatro se iban los 15 min del job y GitHub lo cancelaba (sin
+correo) antes de llegar a las sanas. Entre el 16 y el 24-12-2026 se acumularon
+~1.600 licitaciones sin ingestar por ese motivo. Ahora:
+  - un 5xx en una ficha se reintenta una vez, corto, y se sigue con la proxima
+  - la ficha que falla queda en espera (1 h, 2 h, 4 h... hasta 24 h) y no vuelve
+    a ocupar los primeros lugares; se sigue reintentando, no se descarta
+  - la corrida tiene presupuesto de tiempo: termina sola y guarda su estado
+    antes de que GitHub la cancele
+
 Nota sobre el cursor (bug corregido 2026-08-28)
 -----------------------------------------------
 El cursor se reseteaba a 0 cada medianoche UTC. Con ~4.000 activas, ventana de
@@ -24,7 +38,7 @@ round-robin real: avanza, da la vuelta con módulo y persiste entre días.
 """
 
 import os, sys, time, json, random, logging, requests
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 try:
@@ -68,6 +82,13 @@ SOLO_NUEVAS  = os.getenv("LIC_SOLO_NUEVAS", "0").strip().lower() in ("1", "true"
 # Codigos por request al prefetch de hashes. El filtro va en la URL (in.(...)),
 # asi que trocear evita pasarse del largo maximo con listados de miles.
 HASH_CHUNK   = int(os.getenv("LIC_HASH_CHUNK", "400"))
+# Presupuesto de tiempo de la corrida, en minutos. Tiene que quedar por debajo del
+# timeout-minutes del workflow: un job cancelado por GitHub no guarda el cursor,
+# no deja resultado en el log y no manda correo de fallo.
+MAX_MINUTOS  = float(os.getenv("LIC_MAX_MINUTOS", "12"))
+# Espera de una ficha que falla: ESPERA_BASE_H * 2^(fallos-1), con techo.
+ESPERA_BASE_H = float(os.getenv("LIC_ESPERA_BASE_H", "1"))
+ESPERA_MAX_H  = float(os.getenv("LIC_ESPERA_MAX_H", "24"))
 CURSOR_FILE  = os.getenv("LIC_CURSOR_FILE",
                os.path.join(os.path.dirname(os.path.abspath(__file__)), ".cursor_activas.json"))
 
@@ -85,31 +106,54 @@ class RateLimited(Exception):
     """429 persistente: la cuota del ticket esta agotada, no es un error del codigo."""
 
 
-def _mp_get(params: dict, intentos: int = 4) -> dict:
-    """GET a la API de MP con backoff ante 429/5xx.
+class MPNoDisponible(Exception):
+    """MP respondio 5xx o no respondio. El mensaje no incluye la URL (lleva el ticket)."""
 
-    Antes se reintentaba UNA sola vez ante 429 y, si volvia a fallar, la
-    excepcion la absorbia el except del bucle: la licitacion se contaba como
-    error, el cursor igual avanzaba y esa licitacion quedaba saltada. Ahora el
-    429 persistente sube como RateLimited para que main() corte la corrida sin
-    mover el cursor por encima de lo efectivamente procesado.
+
+def _mp_get(params: dict, intentos: int = 4, intentos_5xx: Optional[int] = None,
+            espera_5xx: float = 30) -> dict:
+    """GET a la API de MP con backoff ante 429, 5xx y cortes de red.
+
+    Los 429 y los 5xx se cuentan por separado porque significan cosas distintas:
+      - 429: hay que bajar el ritmo. Si persiste sube como RateLimited para que
+        main() corte la corrida sin mover el cursor por encima de lo procesado.
+      - 5xx / timeout: al pedir UNA ficha suele ser esa ficha la rota, y esperar
+        minutos no la arregla. main() pide las fichas con intentos_5xx=2.
+
+    Mezclarlos hacia que "500, 500, 500, 429" se informara como cuota agotada.
+    Los timeouts antes no se reintentaban: uno solo en el listado tumbaba el job.
     """
-    espera = 30
-    for intento in range(1, intentos + 1):
-        r = _session.get(MP_API, params={**params, "ticket": MP_TICKET}, timeout=45)
-        if r.status_code == 429 or r.status_code >= 500:
-            if intento == intentos:
-                if r.status_code == 429:
-                    raise RateLimited(f"429 tras {intentos} intentos")
-                r.raise_for_status()
-            log.warning("HTTP %s — reintento %d/%d en %ds",
-                        r.status_code, intento, intentos, espera)
-            time.sleep(espera)
-            espera = min(espera * 2, 240)
+    max_5xx = intentos if intentos_5xx is None else intentos_5xx
+    n429 = n5xx = 0
+    espera_429 = 30
+    while True:
+        r, detalle = None, ""
+        try:
+            r = _session.get(MP_API, params={**params, "ticket": MP_TICKET}, timeout=45)
+        except (requests.Timeout, requests.ConnectionError) as e:
+            detalle = type(e).__name__
+
+        if r is not None and r.status_code == 429:
+            n429 += 1
+            if n429 >= intentos:
+                raise RateLimited(f"429 tras {intentos} intentos")
+            log.warning("HTTP 429 — reintento %d/%d en %ds", n429, intentos, espera_429)
+            time.sleep(espera_429)
+            espera_429 = min(espera_429 * 2, 240)
             continue
+
+        if r is None or r.status_code >= 500:
+            n5xx += 1
+            detalle = detalle or f"HTTP {r.status_code}"
+            if n5xx >= max_5xx:
+                raise MPNoDisponible(f"{detalle} tras {n5xx} intento(s)")
+            log.warning("%s — reintento %d/%d en %ds", detalle, n5xx, max_5xx, espera_5xx)
+            time.sleep(espera_5xx)
+            espera_5xx = min(espera_5xx * 2, 240)
+            continue
+
         r.raise_for_status()
         return r.json()
-    raise RateLimited("sin respuesta utilizable")
 
 def _sb_headers():
     return {"apikey": SB_KEY, "Authorization": f"Bearer {SB_KEY}",
@@ -175,6 +219,23 @@ def _save_cursor(pos: int, total: int = 0, nuevas_pend: int = 0):
         "total_activas": total,
         "nuevas_pendientes": nuevas_pend,
     })
+
+# ── Fichas en espera (mp_sync_cursor, key="activas_en_espera") ───────────────
+def _cargar_espera() -> dict:
+    """codigo -> {"n": fallos seguidos, "hasta": ISO UTC en que se reintenta}."""
+    return dict(load_cursor("activas_en_espera", {}).get("codigos") or {})
+
+def _guardar_espera(espera: dict):
+    save_cursor("activas_en_espera", {"codigos": espera, "total": len(espera)})
+
+def _en_espera(espera: dict, codigo: str, ahora: datetime) -> bool:
+    e = espera.get(codigo)
+    return bool(e) and datetime.fromisoformat(e["hasta"]) > ahora
+
+def _anotar_fallo(espera: dict, codigo: str, ahora: datetime):
+    n = int((espera.get(codigo) or {}).get("n", 0)) + 1
+    horas = min(ESPERA_MAX_H, ESPERA_BASE_H * 2 ** min(n - 1, 10))
+    espera[codigo] = {"n": n, "hasta": (ahora + timedelta(hours=horas)).isoformat()}
 
 # ── Parser ───────────────────────────────────
 import hashlib
@@ -280,6 +341,7 @@ def _parse(lic: dict):
 # ── Main ─────────────────────────────────────
 def main():
     log.info("=== sync_activas ===")
+    limite = time.monotonic() + MAX_MINUTOS * 60
 
     # 1. Listado de activas
     data    = _mp_get({"estado": "activas"})
@@ -308,7 +370,14 @@ def main():
     #    Las nuevas van con prioridad porque su posición alfabética es azarosa:
     #    esperar a que el cursor pase por ahí es lo que hacía que una licitación
     #    publicada hoy tardara días — o no entrara nunca — en aparecer.
-    tramo_nuevas = nuevas_pend[:MAX_NUEVAS]
+    #    Las fichas que vienen fallando se saltan hasta que se cumpla su espera, y
+    #    cuando vuelven van al final: nunca pueden tapar a las sanas.
+    ahora  = datetime.now(timezone.utc)
+    activas = set(todos)
+    espera = {c: e for c, e in _cargar_espera().items() if c in activas}
+    listas = [c for c in nuevas_pend if not _en_espera(espera, c, ahora)]
+    listas.sort(key=lambda c: c in espera)      # estable: conserva el orden
+    tramo_nuevas = listas[:MAX_NUEVAS]
     set_nuevas   = set(tramo_nuevas)
 
     cursor = _load_cursor() % total
@@ -327,18 +396,28 @@ def main():
 
     tramo = tramo_nuevas + tramo_refresh
     log.info("Activas [%s]: %d total | %d sin ingestar (%d en esta corrida) | "
-             "refresco %d desde pos %d",
+             "refresco %d desde pos %d | %d en espera por fallas de MP",
              "solo altas" if SOLO_NUEVAS else "altas + refresco",
-             total, len(nuevas_pend), len(tramo_nuevas), len(tramo_refresh), cursor)
+             total, len(nuevas_pend), len(tramo_nuevas), len(tramo_refresh), cursor,
+             len(nuevas_pend) - len(listas))
 
     # 4. Procesar el tramo: inserta nuevas y re-lee abiertas modificadas
     ok = nuevas = actualizadas = sin_cambio = err = 0
     procesadas_refresh = 0
-    corte_cuota = False
+    corte_cuota = corte_tiempo = False
+    leidas = 0          # fichas que MP si entrego, hayan cambiado o no
+    err_nuevos = 0      # fallas de fichas que NO venian ya en espera
     for codigo in tramo:
+        if time.monotonic() >= limite:
+            log.warning("Presupuesto de %.0f min cumplido — se cierra la corrida; "
+                        "lo que falta sigue en la próxima", MAX_MINUTOS)
+            corte_tiempo = True
+            break
         try:
-            data_det = _mp_get({"codigo": codigo})
+            data_det = _mp_get({"codigo": codigo}, intentos_5xx=2, espera_5xx=5)
             time.sleep(SLEEP)
+            leidas += 1
+            espera.pop(codigo, None)
             if codigo not in set_nuevas:
                 procesadas_refresh += 1
             lics = data_det.get("Listado") or []
@@ -375,6 +454,14 @@ def main():
             log.error("Cuota MP agotada en %s (%s) — se corta la corrida", codigo, e)
             corte_cuota = True
             break
+        except MPNoDisponible as e:
+            log.warning("Ficha %s no disponible en MP (%s) — queda en espera", codigo, e)
+            err += 1
+            err_nuevos += codigo not in espera
+            if codigo in set_nuevas:
+                _anotar_fallo(espera, codigo, datetime.now(timezone.utc))
+            else:
+                procesadas_refresh += 1     # el barrido sigue; vuelve en la otra vuelta
         except Exception as e:
             log.warning("Error %s: %s", codigo, repr(e))
             err += 1
@@ -382,14 +469,24 @@ def main():
     # El cursor solo avanza sobre el refresco efectivamente recorrido. Si la
     # corrida se cortó por cuota, lo pendiente se retoma en la siguiente en vez
     # de quedar saltado hasta la próxima vuelta completa.
-    if corte_cuota:
+    if corte_cuota or corte_tiempo:
         nuevo_cursor = (cursor + procesadas_refresh) % total
     _save_cursor(nuevo_cursor, total, max(0, len(nuevas_pend) - nuevas))
+    # Que MP no entregue NINGUNA de varias fichas que venian bien es la API caida,
+    # no fichas puntuales: rojo, y sin castigarlas con espera. Si las unicas
+    # pendientes son las rotas de siempre (tipico de madrugada) no es alarma.
+    api_caida = err_nuevos >= 5 and leidas == 0
+    if not api_caida:
+        _guardar_espera(espera)
     log.info("Resultado: %d nuevas, %d actualizadas, %d sin cambio, %d errores | "
              "cursor %d→%d de %d | quedan %d sin ingestar",
              nuevas, actualizadas, sin_cambio, err, cursor, nuevo_cursor, total,
              max(0, len(nuevas_pend) - nuevas))
     if corte_cuota:
+        sys.exit(1)
+
+    if api_caida:
+        log.error("MP no entregó ninguna de las %d fichas pedidas", err)
         sys.exit(1)
 
     # Rojo también si se perdió alguna escritura hacia Supabase, no sólo por

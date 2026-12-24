@@ -22,6 +22,9 @@ on:
       por_run:
         description: "Licitaciones por corrida"
         default: "600"
+      nuevas:
+        description: "Cupo de altas (subir a 600 para drenar un atraso)"
+        default: "50"
 
 concurrency:
   group: mp-pesado
@@ -44,7 +47,9 @@ jobs:
       LIC_MAX_POR_RUN:      ${{ github.event.inputs.por_run || '600' }}
       # Las altas ya las tomó el pase horario; acá el grueso es refresco. Se deja
       # un cupo chico por si alguna se publicó entre medio.
-      LIC_MAX_NUEVAS:       "50"
+      LIC_MAX_NUEVAS:       ${{ github.event.inputs.nuevas || '50' }}
+      # Por debajo del timeout de 40, para que siempre alcance a guardar el cursor.
+      LIC_MAX_MINUTOS:      "36"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

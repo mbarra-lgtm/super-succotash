@@ -45,6 +45,9 @@ jobs:
       # se usan 1 o 2 de estos 120.
       LIC_MAX_POR_RUN:      "120"
       LIC_MAX_NUEVAS:       "120"
+      # Cierra sola antes del timeout de 15: si GitHub cancela, no se guarda el
+      # cursor ni llega correo.
+      LIC_MAX_MINUTOS:      "12"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
